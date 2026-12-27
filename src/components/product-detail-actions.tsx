@@ -18,7 +18,8 @@ export function ProductDetailActions({ product }: Props) {
     addToCart(cartProduct, quantity);
     router.push("/cart?checkout=now");
   }
-  const whatsapp = product.sellerWhatsapp?.replace(/\D/g, "");
+  const rawWhatsapp = product.sellerWhatsapp?.replace(/\D/g, "") ?? "";
+  const whatsapp = rawWhatsapp.length >= 7 ? rawWhatsapp : "";
   const message = encodeURIComponent(`Hello, I’m interested in ${product.name} (${product.slug}) listed at UGX ${Number(product.discountPrice || product.price).toLocaleString("en-UG")}. Reference: ${product.id}.`);
 
   return <>

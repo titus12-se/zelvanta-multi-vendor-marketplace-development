@@ -22,7 +22,9 @@ export function AuthForm({ mode }: { mode: "register" | "login" }) {
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "We could not complete that request.");
       if (registering) setMessage(result.message || "Your account was created.");
-      router.replace("/account");
+      const rawNext = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("next") : null;
+      const safeNext = rawNext && rawNext.startsWith("/") && !rawNext.startsWith("//") && !rawNext.includes("\\") ? rawNext : "/account";
+      router.replace(safeNext);
       router.refresh();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Please try again.");

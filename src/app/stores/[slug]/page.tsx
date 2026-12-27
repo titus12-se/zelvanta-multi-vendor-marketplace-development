@@ -26,7 +26,12 @@ export default async function StorefrontPage({ params }: Props) {
       <div style={{ display: "flex", gap: 18, alignItems: "center" }}><span className="store-avatar" style={{ width: 70, height: 70, flexBasis: 70, fontSize: 27 }}>{store.storeName.slice(0, 1).toUpperCase()}</span><div><span className="eyebrow">ZELVANTA storefront</span><h1 style={{ margin: "6px 0 3px", fontSize: 30, letterSpacing: "-.045em" }}>{store.storeName}</h1><div className="detail-seller" style={{ margin: 0 }}><MapPin size={13} />{store.city}, {store.country}<span>·</span><ShieldCheck size={13} />{store.isDemo ? "Preview storefront" : "Approved storefront"}</div></div></div>
       <p style={{ maxWidth: 720, color: "#657389", fontSize: 12, margin: "18px 0 0" }}>{store.description || "Welcome to our independent ZELVANTA storefront."}</p>
       {store.isDemo && <div className="seller-status-banner" style={{ marginTop: 16, marginBottom: 0 }}><strong>Preview storefront</strong>This is clearly identified sample catalog content for product preview. It is not a customer-verified business account.</div>}
-      {store.whatsapp && <a className="button-outline" style={{ marginTop: 16 }} href={`https://wa.me/${store.whatsapp.replace(/\D/g, "")}`} target="_blank" rel="noreferrer">Contact this seller on WhatsApp</a>}
+      {(() => {
+        const waDigits = store.whatsapp?.replace(/\D/g, "") ?? "";
+        return waDigits.length >= 7 ? (
+          <a className="button-outline" style={{ marginTop: 16 }} href={`https://wa.me/${waDigits}`} target="_blank" rel="noreferrer">Contact this seller on WhatsApp</a>
+        ) : null;
+      })()}
     </section>
     <div className="section-heading"><div><span className="eyebrow">Shop this store</span><h2>{products.length} {products.length === 1 ? "listing" : "listings"}</h2></div><Link href="/products" className="section-link"><ArrowLeft size={14} /> Marketplace</Link></div>
     {products.length ? <div className="product-grid" style={{ paddingBottom: 55 }}>{products.map((product) => <ProductCard key={product.id} product={product} />)}</div> : <div className="empty-state" style={{ marginBottom: 55 }}><Store size={23} /><h2>No products published yet</h2><p>Check back soon for this store’s first listing.</p></div>}

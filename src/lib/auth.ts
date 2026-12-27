@@ -6,18 +6,29 @@ import { db } from "@/db";
 import { users } from "@/db/schema";
 
 const scrypt = promisify(scryptCallback);
-const cookieName = "zelvanta_session";
-const maxAgeSeconds = 60 * 60 * 24 * 7;
+export const SESSION_COOKIE_NAME = "zelvanta_session";
+export const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 7;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const globalAuth = globalThis as typeof globalThis & { __zelvantaEphemeralSecret?: string };
-function sessionSecret() {
-  const configured = process.env.SESSION_SECRET;
-  if (configured && configured.length >= 32) return configured;
-  if (process.env.NODE_ENV === "production") {
-    // Ephemeral only for previews: production deployments must set SESSION_SECRET.
-    return globalAuth.__zelvantaEphemeralSecret ??= randomBytes(48).toString("hex");
+export class SessionConfigurationError extends Error {
+  constructor(message = "SESSION_SECRET must be set to at least 32 characters in production.") {
+    super(message);
+    this.name = "SessionConfigurationError";
   }
-  return "local-development-only-change-before-deployment";
+}
+
+const globalAuth = globalThis as typeof globalThis & { __zelvantaDevSessionSecret?: string };
+
+export function getSessionSecret(): string {
+  const configured = process.env.SESSION_SECRET?.trim();
+  if (configured && configured.length >= 32) return configured;
+
+  if (process.env.NODE_ENV === "production") {
+    throw new SessionConfigurationError();
+  }
+
+  // Non-production only: generate a random per-process key instead of a hardcoded literal.
+  return (globalAuth.__zelvantaDevSessionSecret ??= randomBytes(48).toString("hex"));
 }
 
 export type CurrentUser = {
@@ -29,63 +40,133 @@ export type CurrentUser = {
   emailVerified: boolean;
 };
 
-function signature(value: string) {
-  return createHmac("sha256", sessionSecret()).update(value).digest("base64url");
+function signPayload(value: string): string {
+  return createHmac("sha256", getSessionSecret()).update(value).digest("base64url");
 }
 
-export async function hashPassword(password: string) {
+export async function hashPassword(password: string): Promise<string> {
+  if (typeof password !== "string" || password.length === 0) {
+    throw new Error("Password must be a non-empty string.");
+  }
   const salt = randomBytes(16).toString("hex");
-  const key = await scrypt(password, salt, 64) as Buffer;
+  const key = (await scrypt(password, salt, 64)) as Buffer;
   return `scrypt:${salt}:${key.toString("hex")}`;
 }
 
-export async function verifyPassword(password: string, stored: string) {
-  const [algorithm, salt, expectedHex] = stored.split(":");
-  if (algorithm !== "scrypt" || !salt || !expectedHex) return false;
+export async function verifyPassword(password: string, stored: string): Promise<boolean> {
+  if (typeof password !== "string" || password.length === 0 || typeof stored !== "string") {
+    return false;
+  }
+  const parts = stored.split(":");
+  if (parts.length !== 3) return false;
+  const [algorithm, salt, expectedHex] = parts;
+  if (
+    algorithm !== "scrypt" ||
+    !/^[0-9a-f]{32}$/i.test(salt) ||
+    !/^[0-9a-f]{128}$/i.test(expectedHex)
+  ) {
+    return false;
+  }
   const expected = Buffer.from(expectedHex, "hex");
-  const actual = await scrypt(password, salt, expected.length) as Buffer;
+  const actual = (await scrypt(password, salt, expected.length)) as Buffer;
   return expected.length === actual.length && timingSafeEqual(expected, actual);
 }
 
+export function createSessionToken(userId: string, nowSeconds = Math.floor(Date.now() / 1000)): string {
+  if (!UUID_PATTERN.test(userId)) {
+    throw new Error("Invalid user identifier for session token.");
+  }
+  const payload = Buffer.from(
+    JSON.stringify({
+      sub: userId,
+      iat: nowSeconds,
+      exp: nowSeconds + SESSION_MAX_AGE_SECONDS,
+    })
+  ).toString("base64url");
+  return `${payload}.${signPayload(payload)}`;
+}
+
+export function verifySessionToken(
+  token: string,
+  nowSeconds = Math.floor(Date.now() / 1000)
+): { userId: string; exp: number; iat: number } | null {
+  if (typeof token !== "string" || token.length === 0) return null;
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  const [payload, provided] = parts;
+  if (!payload || !provided) return null;
+
+  let expected: Buffer;
+  try {
+    expected = Buffer.from(signPayload(payload));
+  } catch (error) {
+    if (error instanceof SessionConfigurationError) throw error;
+    return null;
+  }
+  const actual = Buffer.from(provided);
+  if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) return null;
+
+  try {
+    const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as {
+      sub?: unknown;
+      exp?: unknown;
+      iat?: unknown;
+    };
+    if (typeof data.sub !== "string" || !UUID_PATTERN.test(data.sub)) return null;
+    if (typeof data.exp !== "number" || !Number.isInteger(data.exp)) return null;
+    if (data.exp <= nowSeconds) return null;
+    if (data.exp > nowSeconds + SESSION_MAX_AGE_SECONDS + 60) return null;
+    const iat = typeof data.iat === "number" && Number.isInteger(data.iat) ? data.iat : data.exp - SESSION_MAX_AGE_SECONDS;
+    if (iat > nowSeconds + 60) return null;
+    return { userId: data.sub, exp: data.exp, iat };
+  } catch {
+    return null;
+  }
+}
+
 export async function createSession(userId: string) {
-  const payload = Buffer.from(JSON.stringify({ sub: userId, exp: Math.floor(Date.now() / 1000) + maxAgeSeconds })).toString("base64url");
-  const token = `${payload}.${signature(payload)}`;
+  const token = createSessionToken(userId);
   const jar = await cookies();
-  jar.set(cookieName, token, {
+  jar.set(SESSION_COOKIE_NAME, token, {
     httpOnly: true,
     secure: process.env.NODE_ENV === "production",
     sameSite: "lax",
     path: "/",
-    maxAge: maxAgeSeconds,
+    maxAge: SESSION_MAX_AGE_SECONDS,
   });
 }
 
 export async function clearSession() {
   const jar = await cookies();
-  jar.set(cookieName, "", { httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "lax", path: "/", maxAge: 0 });
+  jar.set(SESSION_COOKIE_NAME, "", {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === "production",
+    sameSite: "lax",
+    path: "/",
+    maxAge: 0,
+  });
 }
 
 export async function getCurrentUser(): Promise<CurrentUser | null> {
   try {
     const jar = await cookies();
-    const token = jar.get(cookieName)?.value;
+    const token = jar.get(SESSION_COOKIE_NAME)?.value;
     if (!token) return null;
-    const [payload, provided, extra] = token.split(".");
-    if (!payload || !provided || extra) return null;
-    const expected = Buffer.from(signature(payload));
-    const actual = Buffer.from(provided);
-    if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) return null;
-    const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as { sub?: string; exp?: number };
-    if (!data.sub || !data.exp || data.exp < Math.floor(Date.now() / 1000)) return null;
-    const [user] = await db.select({
-      id: users.id,
-      fullName: users.fullName,
-      email: users.email,
-      phone: users.phone,
-      role: users.role,
-      emailVerified: users.emailVerified,
-      status: users.status,
-    }).from(users).where(eq(users.id, data.sub)).limit(1);
+    const verified = verifySessionToken(token);
+    if (!verified) return null;
+    const [user] = await db
+      .select({
+        id: users.id,
+        fullName: users.fullName,
+        email: users.email,
+        phone: users.phone,
+        role: users.role,
+        emailVerified: users.emailVerified,
+        status: users.status,
+      })
+      .from(users)
+      .where(eq(users.id, verified.userId))
+      .limit(1);
     if (!user || user.status !== "active") return null;
     return {
       id: user.id,
@@ -95,7 +176,10 @@ export async function getCurrentUser(): Promise<CurrentUser | null> {
       role: user.role,
       emailVerified: user.emailVerified,
     };
-  } catch {
+  } catch (error) {
+    if (error instanceof SessionConfigurationError) {
+      console.error("[auth]", error.message);
+    }
     return null;
   }
 }
@@ -107,6 +191,24 @@ export async function getSellerForUser(userId: string) {
 }
 
 export function isAdminEmail(email: string) {
-  const allowlist = (process.env.ZELVANTA_ADMIN_EMAILS ?? "").split(",").map((entry) => entry.trim().toLowerCase()).filter(Boolean);
-  return allowlist.includes(email.toLowerCase());
+  const allowlist = (process.env.ZELVANTA_ADMIN_EMAILS ?? "")
+    .split(",")
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean);
+  return allowlist.includes(email.trim().toLowerCase());
+}
+
+export function getPublicSiteOrigin(requestUrl: string): string {
+  const configured = process.env.NEXT_PUBLIC_SITE_URL?.trim();
+  if (configured) {
+    try {
+      const parsed = new URL(configured);
+      if (parsed.protocol === "https:" || (parsed.protocol === "http:" && process.env.NODE_ENV !== "production")) {
+        return parsed.origin;
+      }
+    } catch {
+      // Fall back to request URL origin when NEXT_PUBLIC_SITE_URL is invalid.
+    }
+  }
+  return new URL(requestUrl).origin;
 }

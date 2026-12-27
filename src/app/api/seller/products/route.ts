@@ -33,9 +33,14 @@ export async function POST(request: Request) {
   const brand = cleanText(input.brand, 100) || null;
   const kind = input.kind === "digital" ? "digital" : input.kind === "physical" ? "physical" : null;
   const condition = ["new", "like-new", "used", "refurbished"].includes(String(input.condition)) ? String(input.condition) : "new";
-  const price = Number(input.price);
-  const discountPrice = input.discountPrice === "" || input.discountPrice == null ? null : Number(input.discountPrice);
-  const stock = Number(input.stock);
+  const parseStrictNumber = (value: unknown) => {
+    if (typeof value === "number") return Number.isFinite(value) ? value : NaN;
+    if (typeof value === "string" && value.trim() !== "") return Number(value.trim());
+    return NaN;
+  };
+  const price = parseStrictNumber(input.price);
+  const discountPrice = input.discountPrice === "" || input.discountPrice == null ? null : parseStrictNumber(input.discountPrice);
+  const stock = parseStrictNumber(input.stock);
   const images = Array.isArray(input.images) ? input.images.slice(0, 6) : [];
   if (name.length < 3 || description.length < 20 || !kind || !Number.isFinite(price) || price < 1 || price > 1_000_000_000 || !Number.isInteger(stock) || stock < 0 || stock > 100_000) return Response.json({ error: "Enter a name, description, valid price, listing type, and stock quantity." }, { status: 400 });
   if (discountPrice !== null && (!Number.isFinite(discountPrice) || discountPrice <= 0 || discountPrice >= price)) return Response.json({ error: "A discounted price must be greater than zero and less than the standard price." }, { status: 400 });

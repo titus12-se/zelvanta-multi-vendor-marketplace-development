@@ -67,6 +67,7 @@ export async function getProducts(options: {
   limit?: number;
   query?: string;
   category?: string;
+  sellerId?: string;
   kind?: "physical" | "digital";
   min?: number;
   max?: number;
@@ -79,14 +80,16 @@ export async function getProducts(options: {
     where.push(or(ilike(products.name, pattern), ilike(products.description, pattern), ilike(products.brand, pattern), ilike(sellers.storeName, pattern))!);
   }
   if (options.category) where.push(eq(categories.slug, options.category));
+  if (options.sellerId) where.push(eq(products.sellerId, options.sellerId));
   if (options.kind) where.push(eq(products.kind, options.kind));
-  if (Number.isFinite(options.min) && options.min! >= 0) where.push(gte(products.price, String(options.min)));
-  if (Number.isFinite(options.max) && options.max! > 0) where.push(lte(products.price, String(options.max)));
+  const effectivePrice = sql<string>`COALESCE(CASE WHEN ${products.discountPrice} IS NOT NULL AND ${products.discountPrice} < ${products.price} THEN ${products.discountPrice} ELSE NULL END, ${products.price})`;
+  if (Number.isFinite(options.min) && options.min! >= 0) where.push(gte(effectivePrice, String(options.min)));
+  if (Number.isFinite(options.max) && options.max! > 0) where.push(lte(effectivePrice, String(options.max)));
 
   const sort = options.sort === "price-asc"
-    ? products.price
+    ? effectivePrice
     : options.sort === "price-desc"
-      ? desc(products.price)
+      ? desc(effectivePrice)
       : options.sort === "popular"
         ? desc(products.viewCount)
         : options.sort === "oldest"
@@ -124,6 +127,13 @@ export async function getProductBySlug(slug: string) {
   return product ?? null;
 }
 
+export async function incrementProductView(productId: string) {
+  await db
+    .update(products)
+    .set({ viewCount: sql`${products.viewCount} + 1` })
+    .where(eq(products.id, productId));
+}
+
 export async function getCategories(type?: "physical" | "digital" | "service") {
   return db.select().from(categories).where(and(eq(categories.active, true), type ? eq(categories.type, type) : undefined)).orderBy(categories.sortOrder, categories.name);
 }
@@ -150,8 +160,8 @@ export async function getStores(limit = 6) {
 export async function getStoreBySlug(slug: string) {
   const [store] = await db.select().from(sellers).where(and(eq(sellers.slug, slug), eq(sellers.status, "approved"))).limit(1);
   if (!store) return null;
-  const items = await getProducts({ limit: 48 });
-  return { store, products: items.filter((product) => product.sellerSlug === slug) };
+  const items = await getProducts({ sellerId: store.id, limit: 48 });
+  return { store, products: items };
 }
 
 export async function getServices(limit = 8): Promise<CatalogService[]> {

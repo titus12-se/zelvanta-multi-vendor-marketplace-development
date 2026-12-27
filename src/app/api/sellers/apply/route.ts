@@ -45,7 +45,7 @@ export async function POST(request: Request) {
         payoutDetails: payoutMethod ? { method: payoutMethod, accountName, accountNumber } : undefined,
         status: "pending",
       }).returning({ id: sellers.id, slug: sellers.slug, status: sellers.status, storeName: sellers.storeName });
-      await tx.update(users).set({ role: "seller", phone, updatedAt: new Date() }).where(eq(users.id, user.id));
+      await tx.update(users).set({ phone, updatedAt: new Date() }).where(eq(users.id, user.id));
       await tx.insert(auditLogs).values({ actorId: user.id, action: "seller.application_submitted", targetType: "seller", targetId: created.id });
       return created;
     });

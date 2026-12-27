@@ -1,8 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
-import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { auditLogs, emailVerificationTokens, users } from "@/db/schema";
-import { createSession, hashPassword, isAdminEmail } from "@/lib/auth";
+import { createSession, getPublicSiteOrigin, hashPassword } from "@/lib/auth";
 import { sendVerificationEmail } from "@/lib/email";
 import { cleanText, readJson, requestSecurity } from "@/lib/security";
 
@@ -44,13 +43,12 @@ export async function POST(request: Request) {
     await createSession(user.id);
     await db.insert(auditLogs).values({ actorId: user.id, action: "account.registered", targetType: "user", targetId: user.id });
 
-    const origin = new URL(request.url).origin;
+    const origin = getPublicSiteOrigin(request.url);
     const verified = await sendVerificationEmail(user.email, user.fullName, `${origin}/api/auth/verify-email?token=${encodeURIComponent(token)}`);
     return Response.json({
       user,
       emailDeliveryConfigured: verified,
       message: verified ? "Account created. Check your email to verify your address." : "Account created. Email verification is pending provider configuration.",
-      adminProvisioningRequired: isAdminEmail(user.email),
     }, { status: 201 });
   } catch (error) {
     if (typeof error === "object" && error !== null && "code" in error && error.code === "23505") {

@@ -3,7 +3,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { ArrowRight, MapPin, ShieldCheck, Star } from "lucide-react";
 import { ProductDetailActions } from "@/components/product-detail-actions";
-import { firstImage, formatUGX, getProductBySlug } from "@/lib/marketplace";
+import { firstImage, formatUGX, getProductBySlug, incrementProductView } from "@/lib/marketplace";
 
 type Props = { params: Promise<{ slug: string }> };
 export const dynamic = "force-dynamic";
@@ -23,6 +23,7 @@ export default async function ProductPage({ params }: Props) {
   const { slug } = await params;
   const product = await getProductBySlug(slug).catch(() => null);
   if (!product) notFound();
+  void incrementProductView(product.id).catch(() => undefined);
   const image = firstImage(product.images);
   const price = Number(product.discountPrice || product.price);
   const structuredProduct = {

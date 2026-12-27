@@ -21,9 +21,13 @@ async function getToken() {
     cache: "no-store",
     signal: AbortSignal.timeout(15_000),
   });
-  const result = await response.json() as { token?: string; expiryDate?: string } & PesapalEnvelope;
+  const result = (await response.json()) as { token?: string; expiryDate?: string } & PesapalEnvelope;
   if (!response.ok || result.status !== "200" || !result.token) throw new Error("Pesapal authentication failed.");
-  cachedToken = { value: result.token, expiresAt: result.expiryDate ? Date.parse(result.expiryDate) : Date.now() + 4 * 60_000 };
+  const parsedExpiry = result.expiryDate ? Date.parse(result.expiryDate) : NaN;
+  cachedToken = {
+    value: result.token,
+    expiresAt: Number.isFinite(parsedExpiry) ? parsedExpiry : Date.now() + 4 * 60_000,
+  };
   return cachedToken.value;
 }
 
@@ -35,7 +39,7 @@ async function authorizedFetch<T extends PesapalEnvelope>(path: string, init: Re
     cache: "no-store",
     signal: AbortSignal.timeout(20_000),
   });
-  const result = await response.json() as T;
+  const result = (await response.json()) as T;
   if (!response.ok || result.status !== "200" || result.error) throw new Error(result.error?.message || "Pesapal request failed.");
   return result;
 }
@@ -49,6 +53,8 @@ export async function submitPesapalOrder(input: {
   firstName: string;
   callbackUrl: string;
 }) {
+  const cancelUrl = new URL(input.callbackUrl);
+  cancelUrl.searchParams.set("cancelled", "1");
   return authorizedFetch<{ order_tracking_id?: string; merchant_reference?: string; redirect_url?: string } & PesapalEnvelope>("/Transactions/SubmitOrderRequest", {
     method: "POST",
     body: JSON.stringify({
@@ -57,7 +63,7 @@ export async function submitPesapalOrder(input: {
       amount: input.amount,
       description: input.description.slice(0, 100),
       callback_url: input.callbackUrl,
-      cancellation_url: `${input.callbackUrl}?cancelled=1`,
+      cancellation_url: cancelUrl.toString(),
       notification_id: process.env.PESAPAL_NOTIFICATION_ID,
       billing_address: {
         email_address: input.email,

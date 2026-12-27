@@ -48,6 +48,15 @@ export const emailVerificationTokens = pgTable("email_verification_tokens", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 }, (table) => [index("email_verify_user_idx").on(table.userId)]);
 
+export const passwordResetTokens = pgTable("password_reset_tokens", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  tokenHash: text("token_hash").notNull().unique(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  usedAt: timestamp("used_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [index("password_reset_user_idx").on(table.userId), index("password_reset_expires_idx").on(table.expiresAt)]);
+
 export const sellers = pgTable("sellers", {
   id: uuid("id").defaultRandom().primaryKey(),
   userId: uuid("user_id").notNull().unique().references(() => users.id, { onDelete: "cascade" }),
@@ -173,6 +182,7 @@ export const orders = pgTable("orders", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 }, (table) => [
+  index("orders_checkout_idx").on(table.checkoutId),
   index("orders_buyer_created_idx").on(table.buyerId, table.createdAt),
   index("orders_seller_created_idx").on(table.sellerId, table.createdAt),
   index("orders_status_idx").on(table.status),
@@ -233,7 +243,10 @@ export const payments = pgTable("payments", {
   verifiedAt: timestamp("verified_at", { withTimezone: true }),
   providerPayload: jsonb("provider_payload"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-}, (table) => [index("payments_order_idx").on(table.orderId)]);
+}, (table) => [
+  index("payments_checkout_idx").on(table.checkoutId),
+  index("payments_order_idx").on(table.orderId),
+]);
 
 export const sellerBalances = pgTable("seller_balances", {
   sellerId: uuid("seller_id").primaryKey().references(() => sellers.id, { onDelete: "cascade" }),
@@ -264,7 +277,10 @@ export const payoutRequests = pgTable("payout_requests", {
   adminNote: text("admin_note"),
   requestedAt: timestamp("requested_at", { withTimezone: true }).notNull().defaultNow(),
   resolvedAt: timestamp("resolved_at", { withTimezone: true }),
-}, (table) => [index("payout_requests_status_idx").on(table.status)]);
+}, (table) => [
+  index("payout_requests_status_idx").on(table.status),
+  index("payout_requests_seller_idx").on(table.sellerId, table.requestedAt),
+]);
 
 export const bookings = pgTable("bookings", {
   id: uuid("id").defaultRandom().primaryKey(),

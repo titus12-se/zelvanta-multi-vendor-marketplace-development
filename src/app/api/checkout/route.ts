@@ -1,16 +1,20 @@
 import { randomBytes } from "node:crypto";
 import { and, eq, gte, inArray, sql } from "drizzle-orm";
-import { db } from "@/db";
+import { assertRealDatabaseForFinancialOp, DatabaseConfigurationError, db } from "@/db";
 import { auditLogs, cartItems, checkouts, orderItems, orders, payments, platformSettings, products, sellers } from "@/db/schema";
 import { getCurrentUser } from "@/lib/auth";
 import { pesapalConfigured, submitPesapalOrder } from "@/lib/payments/pesapal";
+import {
+  calculateCommission,
+  fromMinorUnits,
+  normalizeCommissionPercent,
+  toMinorUnits,
+} from "@/lib/payments/ledger";
 import { cleanText, readJson, requestSecurity } from "@/lib/security";
 
 type CartRequestItem = { id: string; quantity: number };
-type CheckoutLine = { productId: string; name: string; unitPrice: number; quantity: number; sellerId: string };
-type SellerBucket = { sellerId: string; lines: CheckoutLine[]; subtotal: number };
-
-const roundMoney = (value: number) => Math.round(value * 100) / 100;
+type CheckoutLine = { productId: string; name: string; unitPriceMinor: number; unitPrice: number; quantity: number; sellerId: string };
+type SellerBucket = { sellerId: string; lines: CheckoutLine[]; subtotalMinor: number };
 
 export async function POST(request: Request) {
   const blocked = requestSecurity(request, 12);
@@ -26,6 +30,14 @@ export async function POST(request: Request) {
   if (!method || !idempotencyKey || !deliveryMode || rawItems.length < 1 || rawItems.length > 30) return Response.json({ error: "Choose a delivery option and payment method, and check your cart items." }, { status: 400 });
   if (method !== "cash_on_delivery" && !pesapalConfigured()) return Response.json({ error: "Online payments are not enabled yet. Set up a Pesapal merchant account and server credentials; no payment has been attempted." }, { status: 503 });
   if (method !== "cash_on_delivery" && !user.emailVerified) return Response.json({ error: "Verify your email before using online checkout." }, { status: 403 });
+  try {
+    assertRealDatabaseForFinancialOp("checkout");
+  } catch (error) {
+    if (error instanceof DatabaseConfigurationError) {
+      return Response.json({ error: "Checkout is temporarily unavailable because PostgreSQL is not configured." }, { status: 503 });
+    }
+    throw error;
+  }
 
   const requested = new Map<string, number>();
   for (const line of rawItems) {
@@ -59,9 +71,7 @@ export async function POST(request: Request) {
 
     result = await db.transaction(async (tx) => {
       const settingRows = await tx.select({ value: platformSettings.value }).from(platformSettings).where(eq(platformSettings.key, "commission_percent")).limit(1);
-      const setting = settingRows[0]?.value as { percent?: number } | number | null;
-      const configuredRate = typeof setting === "number" ? setting : setting?.percent;
-      const commissionPercent = Number.isFinite(configuredRate) ? Math.max(0, Math.min(Number(configuredRate), 20)) : 6;
+      const commissionPercent = normalizeCommissionPercent(settingRows[0]?.value);
       const catalog = await tx.select({
         id: products.id,
         name: products.name,
@@ -72,24 +82,27 @@ export async function POST(request: Request) {
         kind: products.kind,
         sellerId: sellers.id,
         sellerStatus: sellers.status,
-      }).from(products).innerJoin(sellers, eq(products.sellerId, sellers.id)).where(inArray(products.id, [...requested.keys()])).for("update");
+      }).from(products).innerJoin(sellers, eq(products.sellerId, sellers.id)).where(inArray(products.id, [...requested.keys()])).for("update", { of: products });
       if (catalog.length !== requested.size) throw new Error("One or more products are no longer available.");
       const bySeller = new Map<string, SellerBucket>();
       for (const product of catalog) {
         const quantity = requested.get(product.id) ?? 0;
         if (product.status !== "active" || product.sellerStatus !== "approved") throw new Error(`${product.name} is not available to purchase.`);
         if (quantity < 1 || product.stock < quantity) throw new Error(`${product.name} does not have enough stock for your requested quantity.`);
-        const unitPrice = Number(product.discountPrice && Number(product.discountPrice) < Number(product.price) ? product.discountPrice : product.price);
-        if (!Number.isFinite(unitPrice) || unitPrice <= 0) throw new Error("A listing has an invalid price.");
-        const bucket = bySeller.get(product.sellerId) ?? { sellerId: product.sellerId, lines: [], subtotal: 0 };
-        bucket.lines.push({ productId: product.id, name: product.name, unitPrice, quantity, sellerId: product.sellerId });
-        bucket.subtotal = roundMoney(bucket.subtotal + unitPrice * quantity);
+        const effectiveRaw = product.discountPrice && Number(product.discountPrice) < Number(product.price) ? product.discountPrice : product.price;
+        const unitPriceMinor = toMinorUnits(effectiveRaw);
+        if (unitPriceMinor <= 0) throw new Error("A listing has an invalid price.");
+        const unitPrice = unitPriceMinor / 100;
+        const bucket = bySeller.get(product.sellerId) ?? { sellerId: product.sellerId, lines: [], subtotalMinor: 0 };
+        bucket.lines.push({ productId: product.id, name: product.name, unitPriceMinor, unitPrice, quantity, sellerId: product.sellerId });
+        bucket.subtotalMinor += unitPriceMinor * quantity;
         bySeller.set(product.sellerId, bucket);
       }
 
-      const total = roundMoney([...bySeller.values()].reduce((sum, bucket) => sum + bucket.subtotal, 0));
+      const totalMinor = [...bySeller.values()].reduce((sum, bucket) => sum + bucket.subtotalMinor, 0);
+      const total = totalMinor / 100;
       const checkoutNumber = `ZVC-${randomBytes(9).toString("hex").toUpperCase()}`;
-      const [createdCheckout] = await tx.insert(checkouts).values({ checkoutNumber, buyerId: user.id, method, paymentState: "pending", amount: total.toFixed(2), idempotencyKey }).returning({ id: checkouts.id, checkoutNumber: checkouts.checkoutNumber });
+      const [createdCheckout] = await tx.insert(checkouts).values({ checkoutNumber, buyerId: user.id, method, paymentState: "pending", amount: fromMinorUnits(totalMinor), idempotencyKey }).returning({ id: checkouts.id, checkoutNumber: checkouts.checkoutNumber });
       const createdOrders: Array<{ id: string; orderNumber: string; sellerId: string; subtotal: number }> = [];
       let orderSequence = 1;
       for (const bucket of bySeller.values()) {
@@ -97,8 +110,7 @@ export async function POST(request: Request) {
           const [reserved] = await tx.update(products).set({ stock: sql`${products.stock} - ${line.quantity}`, updatedAt: new Date() }).where(and(eq(products.id, line.productId), gte(products.stock, line.quantity))).returning({ id: products.id });
           if (!reserved) throw new Error(`${line.name} sold out while your order was being prepared. Please refresh your cart.`);
         }
-        const commission = roundMoney(bucket.subtotal * commissionPercent / 100);
-        const earnings = roundMoney(bucket.subtotal - commission);
+        const split = calculateCommission(fromMinorUnits(bucket.subtotalMinor), commissionPercent);
         const orderNumber = `${checkoutNumber}-${orderSequence++}`;
         const [createdOrder] = await tx.insert(orders).values({
           checkoutId: createdCheckout.id,
@@ -108,22 +120,29 @@ export async function POST(request: Request) {
           status: method === "cash_on_delivery" ? "confirmed" : "pending_payment",
           method,
           paymentState: "pending",
-          subtotal: bucket.subtotal.toFixed(2),
-          deliveryAmount: "0",
-          discountAmount: "0",
-          commissionAmount: commission.toFixed(2),
-          sellerEarnings: earnings.toFixed(2),
+          subtotal: split.subtotal,
+          deliveryAmount: "0.00",
+          discountAmount: "0.00",
+          commissionAmount: split.commissionAmount,
+          sellerEarnings: split.sellerEarnings,
           deliveryMode,
           deliveryAddress: deliveryMode === "seller_delivery" ? address : null,
           idempotencyKey,
         }).returning({ id: orders.id, orderNumber: orders.orderNumber, sellerId: orders.sellerId });
-        await tx.insert(orderItems).values(bucket.lines.map((line) => ({ orderId: createdOrder.id, productId: line.productId, productName: line.name, unitPrice: line.unitPrice.toFixed(2), quantity: line.quantity, lineTotal: roundMoney(line.unitPrice * line.quantity).toFixed(2) })));
+        await tx.insert(orderItems).values(bucket.lines.map((line) => ({
+          orderId: createdOrder.id,
+          productId: line.productId,
+          productName: line.name,
+          unitPrice: fromMinorUnits(line.unitPriceMinor),
+          quantity: line.quantity,
+          lineTotal: fromMinorUnits(line.unitPriceMinor * line.quantity),
+        })));
         if (method === "cash_on_delivery") {
-          await tx.insert(payments).values({ checkoutId: createdCheckout.id, orderId: createdOrder.id, provider: "cash_on_delivery", idempotencyKey: `cod:${createdOrder.id}`, amount: bucket.subtotal.toFixed(2), status: "pending" });
+          await tx.insert(payments).values({ checkoutId: createdCheckout.id, orderId: createdOrder.id, provider: "cash_on_delivery", idempotencyKey: `cod:${createdOrder.id}`, amount: split.subtotal, status: "pending" });
         }
-        createdOrders.push({ id: createdOrder.id, orderNumber: createdOrder.orderNumber, sellerId: createdOrder.sellerId, subtotal: bucket.subtotal });
+        createdOrders.push({ id: createdOrder.id, orderNumber: createdOrder.orderNumber, sellerId: createdOrder.sellerId, subtotal: bucket.subtotalMinor / 100 });
       }
-      await tx.insert(auditLogs).values({ actorId: user.id, action: "checkout.created", targetType: "checkout", targetId: createdCheckout.id, details: { orderCount: createdOrders.length, method } });
+      await tx.insert(auditLogs).values({ actorId: user.id, action: "checkout.created", targetType: "checkout", targetId: createdCheckout.id, details: { orderCount: createdOrders.length, method, commissionPercent } });
       if (method === "cash_on_delivery") await tx.delete(cartItems).where(eq(cartItems.userId, user.id));
       return { checkoutId: createdCheckout.id, checkoutNumber: createdCheckout.checkoutNumber, amount: total, method, orders: createdOrders };
     });
@@ -164,10 +183,21 @@ export async function POST(request: Request) {
   } catch (error) {
     console.error("Pesapal initiation failed", error);
     await db.transaction(async (tx) => {
-      await tx.update(checkouts).set({ paymentState: "failed" }).where(eq(checkouts.id, result.checkoutId));
-      await tx.update(orders).set({ paymentState: "failed", status: "cancelled", updatedAt: new Date() }).where(eq(orders.checkoutId, result.checkoutId));
-      for (const [productId, quantity] of requested.entries()) await tx.update(products).set({ stock: sql`${products.stock} + ${quantity}`, updatedAt: new Date() }).where(eq(products.id, productId));
-      await tx.insert(auditLogs).values({ actorId: user.id, action: "payment.initiation_failed", targetType: "checkout", targetId: result.checkoutId, details: { provider: "pesapal" } });
+      await tx.update(checkouts).set({ paymentState: "failed" }).where(and(eq(checkouts.id, result.checkoutId), eq(checkouts.paymentState, "pending")));
+      const cancelledOrders = await tx
+        .update(orders)
+        .set({ paymentState: "failed", status: "cancelled", updatedAt: new Date() })
+        .where(and(eq(orders.checkoutId, result.checkoutId), eq(orders.status, "pending_payment")))
+        .returning({ id: orders.id });
+      for (const cancelledOrder of cancelledOrders) {
+        const lines = await tx.select({ productId: orderItems.productId, quantity: orderItems.quantity }).from(orderItems).where(eq(orderItems.orderId, cancelledOrder.id));
+        for (const line of lines) {
+          if (line.productId) {
+            await tx.update(products).set({ stock: sql`${products.stock} + ${line.quantity}`, updatedAt: new Date() }).where(eq(products.id, line.productId));
+          }
+        }
+      }
+      await tx.insert(auditLogs).values({ actorId: user.id, action: "payment.initiation_failed", targetType: "checkout", targetId: result.checkoutId, details: { provider: "pesapal", cancelledOrders: cancelledOrders.length } });
     });
     return Response.json({ error: "The payment provider could not start checkout. No payment is marked successful; try again or choose cash on delivery." }, { status: 502 });
   }

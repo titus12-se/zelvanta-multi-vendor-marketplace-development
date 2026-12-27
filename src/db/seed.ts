@@ -1,5 +1,6 @@
+import "dotenv/config";
 import { eq } from "drizzle-orm";
-import { db, pool } from "@/db";
+import { db, isDatabaseConfigured, pool } from "@/db";
 import { categories, products, sellers, services, users } from "@/db/schema";
 
 const categorySeeds = [
@@ -43,6 +44,9 @@ const previewStores = [
 ];
 
 async function seed() {
+  if (!isDatabaseConfigured()) {
+    throw new Error("DATABASE_URL is required to seed PostgreSQL. Refusing to run against mock storage.");
+  }
   for (const [index, [name, slug, type, icon]] of categorySeeds.entries()) {
     await db.insert(categories).values({ name, slug, type, icon, sortOrder: index + 1 }).onConflictDoNothing({ target: categories.slug });
   }
