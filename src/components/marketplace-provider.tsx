@@ -43,11 +43,16 @@ export function MarketplaceProvider({ children }: { children: ReactNode }) {
   const [hydrated, setHydrated] = useState(false);
 
   useEffect(() => {
+    let active = true;
     const parsedCart = readStored<unknown>("zelvanta_cart_v1", []);
     const parsedWishlist = readStored<unknown>("zelvanta_wishlist_v1", []);
-    if (Array.isArray(parsedCart)) setCart(parsedCart.filter((item): item is CartLine => Boolean(item && typeof item.id === "string" && Number.isInteger(item.quantity) && item.quantity > 0)));
-    if (Array.isArray(parsedWishlist)) setWishlist(parsedWishlist.filter((item): item is string => typeof item === "string"));
-    setHydrated(true);
+    queueMicrotask(() => {
+      if (!active) return;
+      if (Array.isArray(parsedCart)) setCart(parsedCart.filter((item): item is CartLine => Boolean(item && typeof item.id === "string" && Number.isInteger(item.quantity) && item.quantity > 0)));
+      if (Array.isArray(parsedWishlist)) setWishlist(parsedWishlist.filter((item): item is string => typeof item === "string"));
+      setHydrated(true);
+    });
+    return () => { active = false; };
   }, []);
 
   useEffect(() => {
